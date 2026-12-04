@@ -1,4 +1,5 @@
 import { config } from "../config";
+import * as db from "../db";
 import { provider as defaultLlm } from "../llm/provider";
 import { ChatResponse, LlmProvider, NeutralMessage, ToolDef, ToolResultMsg } from "../llm/types";
 import { SPANISH_INVITE, spanishEnabled } from "../persona";
@@ -249,6 +250,7 @@ export class DeepgramCascade implements RealtimeModel {
           // drop the whole call. Say so instead of leaving dead air — silence
           // makes callers ask "are you there?".
           console.error("voice turn failed:", err);
+          db.recordFailure("phone", err);
           const seq = ++this.turnSeq;
           this.currentItemId = `item_${seq}`;
           try {

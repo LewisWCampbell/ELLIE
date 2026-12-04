@@ -96,7 +96,15 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_facts_phone ON facts(phone_number);
   CREATE INDEX IF NOT EXISTS idx_transcripts_call ON transcripts(call_sid);
   CREATE INDEX IF NOT EXISTS idx_bookings_phone ON bookings(phone_number);
+  CREATE TABLE IF NOT EXISTS failures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
   CREATE INDEX IF NOT EXISTS idx_queries_created ON queries(created_at);
+  CREATE INDEX IF NOT EXISTS idx_failures_created ON failures(created_at);
 `);
 
 // Reminder bookkeeping. Nullable and added by migration so an existing
@@ -758,6 +766,92 @@ const pruneQueriesStmt = db.prepare("DELETE FROM queries WHERE created_at < ?");
 /** Drop log entries past the retention window. Returns rows removed. */
 export function pruneQueries(beforeISO: string): number {
   return pruneQueriesStmt.run(sqliteTime(beforeISO)).changes;
+}
+
+/* ---------------------------------------------------------------------------
+ * Failed turns, and the counts behind the owner's daily update.
+ *
+ * A turn that throws is answered with an apology and a console.error, and for
+ * four days in December 2026 that was every turn on every channel: the model
+ * account had run out of credit and nothing told the owner. The log line is
+ * only evidence for someone already looking. This table is what lets the
+ * service say so itself.
+ * ------------------------------------------------------------------------ */
+
+const insertFailureStmt = db.prepare("INSERT INTO failures (channel, message) VALUES (?, ?)");
+
+/** Record one failed turn. Never throws: it runs inside a catch block. */
+export function recordFailure(channel: string, err: unknown): void {
+  try {
+    const raw = err instanceof Error ? err.message : String(err);
+    insertFailureStmt.run(channel, raw.replace(/\s+/g, " ").slice(0, 300));
+  } catch (e) {
+    console.error("[db] could not record a failure:", e);
+  }
+}
+
+export interface FailureRow {
+  channel: string;
+  message: string;
+  created_at: string;
+}
+
+const failuresSinceStmt = db.prepare(
+  "SELECT channel, message, created_at FROM failures WHERE created_at >= ? ORDER BY id DESC LIMIT 500"
+);
+
+/** Failed turns since a moment, newest first. */
+export function getFailuresSince(sinceISO: string): FailureRow[] {
+  return failuresSinceStmt.all(sqliteTime(sinceISO)) as FailureRow[];
+}
+
+const pruneFailuresStmt = db.prepare("DELETE FROM failures WHERE created_at < ?");
+
+export function pruneFailures(beforeISO: string): number {
+  return pruneFailuresStmt.run(sqliteTime(beforeISO)).changes;
+}
+
+const callsStartedSinceStmt = db.prepare(
+  `SELECT call_sid, phone_number, started_at, ended_at
+     FROM calls WHERE started_at >= ? ORDER BY started_at DESC LIMIT 1000`
+);
+
+/** Every call that started since a moment (the daily update's window). */
+export function getCallsStartedSince(sinceISO: string): CallRow[] {
+  return callsStartedSinceStmt.all(sqliteTime(sinceISO)) as CallRow[];
+}
+
+const textsSinceStmt = db.prepare(
+  `SELECT COUNT(*) AS messages, COUNT(DISTINCT call_sid) AS people
+     FROM transcripts
+    WHERE call_sid LIKE 'sms:%' AND role = 'caller' AND created_at >= ?`
+);
+
+/** Inbound texts since a moment, and how many numbers they came from. */
+export function getTextsSince(sinceISO: string): { messages: number; people: number } {
+  return textsSinceStmt.get(sqliteTime(sinceISO)) as { messages: number; people: number };
+}
+
+const bookingsCreatedSinceStmt = db.prepare(
+  `SELECT phone_number, call_sid, name, email, topic, start_at, status, event_link, created_at
+     FROM bookings WHERE created_at >= ? ORDER BY start_at ASC`
+);
+
+/** Bookings written since a moment, whatever day they are for. */
+export function getBookingsCreatedSince(sinceISO: string): BookingRow[] {
+  return bookingsCreatedSinceStmt.all(sqliteTime(sinceISO)) as BookingRow[];
+}
+
+const bookingsStartingStmt = db.prepare(
+  `SELECT phone_number, call_sid, name, email, topic, start_at, status, event_link, created_at
+     FROM bookings
+    WHERE start_at >= ? AND start_at < ? AND status NOT IN ('cancelled', 'canceled')
+    ORDER BY start_at ASC`
+);
+
+/** Live bookings whose appointment falls inside a window (start_at is ISO). */
+export function getBookingsStartingBetween(fromISO: string, untilISO: string): BookingRow[] {
+  return bookingsStartingStmt.all(fromISO, untilISO) as BookingRow[];
 }
 
 /**

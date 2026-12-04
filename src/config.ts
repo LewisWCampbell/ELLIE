@@ -315,6 +315,17 @@ export const config = {
   },
 
   /**
+   * The owner's daily update on the intake channel: what came in over the last
+   * 24 hours, what is on the calendar today, and whether anything failed.
+   * DAILY_UPDATE=0 turns it off. DAILY_UPDATE_HOUR is the local hour (0 to 23,
+   * in BOOKING_TIMEZONE) it goes out.
+   */
+  daily: {
+    enabled: (process.env.DAILY_UPDATE ?? "1") !== "0",
+    hour: Math.min(23, Math.max(0, Math.trunc(Number(process.env.DAILY_UPDATE_HOUR ?? 8)) || 0)),
+  },
+
+  /**
    * Repeat-caller escalation, keyed on the calling number, to blunt someone
    * dialing over and over to run up cost. Counting the calls a number has
    * placed within `windowHours`:

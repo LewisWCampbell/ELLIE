@@ -162,6 +162,7 @@ Names and purposes only, secrets are set via Secret Manager, never written down:
 <tr><td><code>ABUSE_*</code></td><td>Repeat-caller thresholds, window, and the limited-tier duration cap.</td></tr>
 <tr><td><code>RECORDING_*</code></td><td>Off-by-default call recording: enable flag, GCS bucket, prefix.</td></tr>
 <tr><td><code>QUERY_LOG</code></td><td>Set to <code>0</code> to stop logging questions for the gap report; default on.</td></tr>
+<tr><td><code>DAILY_UPDATE</code> · <code>DAILY_UPDATE_HOUR</code></td><td>The owner's daily update on the intake channel. <code>0</code> turns it off; the hour is local to <code>BOOKING_TIMEZONE</code>, default <code>8</code>.</td></tr>
 <tr><td><code>GAP_MIN_SCORE</code> · <code>GAP_RETENTION_DAYS</code> · <code>GAP_DIGEST_DAYS</code></td><td>What counts as unanswered, how long questions are kept, and how often the digest goes out (<code>0</code> = never).</td></tr>
 </table></div>
 

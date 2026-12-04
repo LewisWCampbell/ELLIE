@@ -31,6 +31,7 @@
     "verify:notify": "tsx src/notify.verify.ts",
     "verify:greeting": "tsx src/greeting.verify.ts",
     "verify:gaps": "tsx src/gaps.verify.ts",
+    "verify:daily": "tsx src/daily.verify.ts",
     "check:docs": "tsx tools/check-docs.ts"
   },
   "repository": {

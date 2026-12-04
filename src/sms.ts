@@ -444,6 +444,7 @@ smsRouter.post("/sms", validateTwilio, async (req: Request, res: Response) => {
     if (resp.text.trim()) replyText = resp.text.trim();
   } catch (e) {
     console.error("[sms] turn failed:", e);
+    db.recordFailure("sms", e);
   }
 
   thread.messages.push({ role: "assistant", text: replyText, toolCalls: [] });

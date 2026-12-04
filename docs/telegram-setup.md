@@ -49,6 +49,37 @@ gcloud run services update letstalk-elle --region us-central1 \
   --update-env-vars TELEGRAM_OWNER_ID=<the number it told you>
 ```
 
+## The daily update
+
+Once a day, at `DAILY_UPDATE_HOUR` (default `8`, local to `BOOKING_TIMEZONE`),
+the bot sends the owner a summary: calls, texts, web questions and bookings
+from the last 24 hours, the intro calls in the next 24, and how many are
+awaiting confirmation. `DAILY_UPDATE=0` turns it off.
+
+It is built without the language model, so it still arrives when the model is
+what is broken. Any reply that failed in the window leads the message, with a
+count per channel and the latest error. That is how an exhausted API balance
+or a missing quota shows up the next morning, not days later.
+
+Preview it with `GET /admin/daily`; send it now with
+`POST /admin/send-daily?force=1`. `npm run verify:daily` checks it offline.
+
+The service checks every ten minutes on its own, which is enough while an
+instance is running. If the service can scale to zero, add a scheduler job so
+the request wakes it:
+
+```bash
+gcloud scheduler jobs create http elle-daily-update \
+  --location us-central1 \
+  --schedule="5 8 * * *" --time-zone="America/Los_Angeles" \
+  --uri="https://talk.lewiswcampbell.com/admin/send-daily" --http-method=POST \
+  --headers="X-Admin-Token=$(gcloud secrets versions access latest --secret=admin-token)"
+```
+
+The counts come from the instance's own database. Calls and bookings are
+restored from the archive after a restart; texts, web questions and failure
+counts are not, so an update sent less than a day after a restart says so.
+
 ## Diagnosing silence
 
 Telegram never reports a rejected update as an error, so the service logs are the

@@ -21,6 +21,7 @@ import { adminRouter } from "./admin";
 import { sweepStaleSessions } from "./sessions";
 import { sendDueReminders } from "./booking/reminders";
 import { maybeSendDigest } from "./gaps";
+import { maybeSendDaily } from "./daily";
 import { startArchive, restoreFromArchive, flushAll, archiveEnabled } from "./archive";
 
 /** Returns an error string if the configured text LLM provider is missing creds. */
@@ -195,6 +196,19 @@ setInterval(() => {
     if (r === "sent") console.log("[gaps] weekly digest sent");
   });
 }, 60 * 60 * 1000).unref();
+
+/**
+ * Daily update. Checked every ten minutes because it is due during one
+ * specific local hour, and an hourly tick that started at the wrong minute
+ * could deliver it fifty-nine minutes late.
+ */
+setInterval(() => {
+  void maybeSendDaily()
+    .then((r) => {
+      if (r === "sent") console.log("[daily] update sent");
+    })
+    .catch((e) => console.error("[daily] failed:", e));
+}, 10 * 60 * 1000).unref();
 
 // Begin copying calls to durable storage before the first one can arrive.
 startArchive();
