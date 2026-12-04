@@ -95,6 +95,7 @@ webRouter.post("/api/chat", rateLimit("chat", 30, 10 * 60 * 1000), async (req: R
     res.json(result);
   } catch (err) {
     console.error("Chat error:", err);
+    db.recordFailure("web", err);
     res.status(500).json({ error: "The assistant had a hiccup. Please try again." });
   }
 });

@@ -558,6 +558,7 @@ async function handleUpdate(req: Request, update: Record<string, unknown>): Prom
     if (resp.text.trim()) replyText = resp.text.trim();
   } catch (e) {
     console.error("[telegram] turn failed:", e);
+    db.recordFailure("telegram", e);
   }
 
   thread.messages.push({ role: "assistant", text: replyText, toolCalls: [] });

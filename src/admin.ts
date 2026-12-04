@@ -7,6 +7,7 @@ import { runCalendarCheck } from "./booking/calendarCheck";
 import { sendDueReminders } from "./booking/reminders";
 import { archiveStatus } from "./archive";
 import { gapReport, formatGapReport, maybeSendDigest } from "./gaps";
+import { dailyReport, formatDailyReport, maybeSendDaily } from "./daily";
 import {
   currentVoiceProvider,
   voiceProviderMinutesLeft,
@@ -212,6 +213,26 @@ adminRouter.post("/admin/send-digest", requireToken, async (_req: Request, res: 
   db.setSetting("gap_digest_at", new Date(0).toISOString());
   const result = await maybeSendDigest();
   res.json({ result, preview: formatGapReport(gapReport()) });
+});
+
+/**
+ * The daily update. GET previews it without sending. POST sends it if it is
+ * due and not yet sent today, which is what a Cloud Scheduler job should call:
+ * the request also wakes an instance that had scaled to zero, the one case the
+ * in-process timer cannot cover. POST with ?force=1 sends regardless.
+ *
+ *   gcloud scheduler jobs create http elle-daily-update \
+ *     --schedule="5 8 * * *" --time-zone="America/Los_Angeles" \
+ *     --uri="$URL/admin/send-daily" --http-method=POST \
+ *     --headers="X-Admin-Token=$(gcloud secrets versions access latest --secret=admin-token)"
+ */
+adminRouter.get("/admin/daily", requireToken, (_req: Request, res: Response) => {
+  res.type("text/plain").send(formatDailyReport(dailyReport()) + "\n");
+});
+
+adminRouter.post("/admin/send-daily", requireToken, async (req: Request, res: Response) => {
+  const result = await maybeSendDaily(new Date(), req.query.force === "1");
+  res.json({ result, preview: formatDailyReport(dailyReport()) });
 });
 
 adminRouter.get("/admin/gaps", requireToken, (req: Request, res: Response) => {
