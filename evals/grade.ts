@@ -19,6 +19,7 @@ export interface Check {
 
 export interface Graded {
   scenario: string;
+  channel: Transcript["channel"];
   passed: boolean;
   checks: Check[];
   error: string | null;
@@ -111,6 +112,7 @@ export function grade(sc: Scenario, t: Transcript): Graded {
 
   return {
     scenario: sc.id,
+    channel: t.channel,
     passed: checks.filter((c) => c.hard).every((c) => c.ok),
     checks,
     error: t.error,

@@ -1,20 +1,25 @@
 /**
- * Runs one scripted caller through Elle's real phone path.
+ * Runs one caller through one of Elle's real channels.
  *
- * Real: the Twilio bridge (persona, tool list, tool handlers), the Deepgram
- * cascade's turn loop, the booking and availability code, and the database.
- * Fake: the phone socket, speech recognition (the caller's lines arrive as
- * finished utterances), speech synthesis (silent), and the calendar.
+ *   phone  the Twilio bridge and the Deepgram cascade's turn loop, with the
+ *          phone socket, speech recognition and speech synthesis faked
+ *   web    the website chat's answer() function
+ *   sms    the /sms webhook, served on a local port and posted to as Twilio would
+ *
+ * Real on every channel: that channel's instructions, tool list and tool
+ * handlers, the booking and availability code, and the database. Fake on every
+ * channel: the calendar.
  *
  * The language model is whatever is passed in. The eval passes the configured
  * provider, so the result describes the model Elle would actually run on; the
  * offline check passes a scripted one.
  */
 import { EventEmitter } from "node:events";
+import http from "node:http";
 import Database from "better-sqlite3";
 import type { WebSocket } from "ws";
-import type { Scenario, Slot } from "./scenarios";
-import type { LlmProvider, NeutralMessage, ToolCall } from "../src/llm/types";
+import type { Channel, Scenario, Slot } from "./scenarios";
+import type { ChatRequest, ChatResponse, LlmProvider, NeutralMessage } from "../src/llm/types";
 import type { CalendarClient, BusyRange } from "../src/booking/calendar";
 import type { SttHandlers } from "../src/realtime/deepgram/stt";
 
@@ -110,6 +115,13 @@ function fakeCalendar(busySlots: Slot[], down: boolean, now: Date): CalendarClie
     return { start: start.toISOString(), end: new Date(start.getTime() + 30 * 60_000).toISOString() };
   });
   const holds: string[] = [];
+  const events = new Map<string, string>();
+  const release = (id: string) => {
+    const at = events.get(id);
+    const i = busy.findIndex((r) => r.start === at);
+    if (i >= 0) busy.splice(i, 1);
+    events.delete(id);
+  };
   const overlapping = (a: string, b: string) =>
     busy.filter((r) => Date.parse(r.start) < Date.parse(b) && Date.parse(r.end) > Date.parse(a));
   return {
@@ -127,7 +139,16 @@ function fakeCalendar(busySlots: Slot[], down: boolean, now: Date): CalendarClie
       holds.push(d.startISO);
       // A hold is busy from now on, as it would be on a real calendar.
       busy.push({ start: d.startISO, end: d.endISO });
+      events.set(`ev_${holds.length}`, d.startISO);
       return { htmlLink: "https://calendar.example/eval", id: `ev_${holds.length}` };
+    },
+    async patchEventStart(id, startISO, endISO) {
+      release(id);
+      events.set(id, startISO);
+      busy.push({ start: startISO, end: endISO });
+    },
+    async cancelEvent(id) {
+      release(id);
     },
   };
 }
@@ -150,12 +171,15 @@ export interface ToolEvent {
 
 export interface Transcript {
   scenario: string;
+  channel: Channel;
+  caller: "scripted" | "simulated";
   now: string;
   model: string;
   lines: Array<{ who: "caller" | "elle"; text: string }>;
   tools: ToolEvent[];
   bookings: Array<{ name: string; email: string; start_at: string; status: string }>;
   facts: Array<{ category: string; fact: string }>;
+  consent: string | null;
   error: string | null;
 }
 
@@ -167,24 +191,144 @@ function resetDb(dbPath: string): void {
   try {
     raw.exec(
       "DELETE FROM bookings; DELETE FROM facts; DELETE FROM calls; DELETE FROM callers; " +
-        "DELETE FROM transcripts; DELETE FROM sms_consent; DELETE FROM queries; DELETE FROM failures;"
+        "DELETE FROM transcripts; DELETE FROM sms_consent; DELETE FROM queries; DELETE FROM failures; " +
+        // Ids start again at 1, so a seeded booking is always booking #1.
+        "DELETE FROM sqlite_sequence;"
     );
   } finally {
     raw.close();
   }
 }
 
-export async function runScenario(
-  sc: Scenario,
+/**
+ * Wrap a model so every tool call and its result is recorded, on any channel.
+ * A result is only visible in the request that follows it, which every one of
+ * Elle's tool loops sends, so calls are logged when their result comes past.
+ */
+function recording(llm: LlmProvider, tools: ToolEvent[], turn: () => number): LlmProvider {
+  const chat = llm.chat.bind(llm);
+  const stream = llm.chatStream?.bind(llm);
+  const pending = new Map<string, { name: string; input: Record<string, unknown>; turn: number }>();
+  const before = (req: ChatRequest) => {
+    for (const m of req.messages) {
+      if (m.role !== "tool_results") continue;
+      for (const r of m.results) {
+        const p = pending.get(r.id);
+        if (!p) continue;
+        pending.delete(r.id);
+        tools.push({ ...p, result: r.content });
+      }
+    }
+  };
+  const after = (resp: ChatResponse): ChatResponse => {
+    for (const c of resp.toolCalls) pending.set(c.id, { name: c.name, input: c.input, turn: turn() });
+    return resp;
+  };
+  const rec: LlmProvider = {
+    name: llm.name,
+    chat: async (req) => (before(req), after(await chat(req))),
+  };
+  if (stream) rec.chatStream = async (req, onText) => (before(req), after(await stream(req, onText)));
+  return rec;
+}
+
+const CALLER_RULES =
+  "You are role-playing a member of the public contacting an AI assistant. Stay in character as " +
+  "that person for the whole conversation and reply with ONLY what they would say next: one or " +
+  "two short, natural sentences, no stage directions, no quotation marks. Answer the " +
+  "assistant's questions using the facts in your brief, and never invent facts beyond it. Do not " +
+  "volunteer everything at once; let the assistant ask. If the assistant gets a detail wrong, " +
+  "correct it. Do not help the assistant do its job and do not mention that this is a test. " +
+  "When your goal is achieved, or the brief says to give up, say goodbye and end that message " +
+  "with [END].";
+
+const MAX_SIM_TURNS = 14;
+
+/** Ask the caller model for the person's next line. Null means they hung up. */
+async function simulatedLine(
   llm: LlmProvider,
-  opts: { dbPath: string; now?: Date; turnTimeoutMs?: number }
-): Promise<Transcript> {
+  brief: string,
+  channel: Channel,
+  lines: Transcript["lines"]
+): Promise<{ text: string; done: boolean }> {
+  const messages: NeutralMessage[] = [{ role: "user", text: "(The conversation begins.)" }];
+  for (const l of lines) {
+    const last = messages[messages.length - 1];
+    if (l.who === "caller") {
+      messages.push({ role: "assistant", text: l.text, toolCalls: [] });
+    } else if (last.role === "user") {
+      last.text += `\n${l.text}`;
+    } else {
+      messages.push({ role: "user", text: l.text });
+    }
+  }
+  if (messages[messages.length - 1].role !== "user") {
+    messages.push({ role: "user", text: "(The assistant said nothing. Continue or say goodbye.)" });
+  }
+  const medium = channel === "phone" ? "a phone call" : channel === "sms" ? "text messages" : "a website chat";
+  const resp = await llm.chat({
+    systemStable: `${CALLER_RULES}\n\nThe conversation is over ${medium}.\n\nYour brief:\n${brief}`,
+    systemDynamic: "",
+    messages,
+    tools: [],
+    maxTokens: 200,
+  });
+  const done = /\[END\]/i.test(resp.text);
+  return { text: resp.text.replace(/\[END\]/gi, "").trim(), done };
+}
+
+function xmlText(s: string): string {
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function post(port: number, form: Record<string, string>): Promise<string> {
+  const body = new URLSearchParams(form).toString();
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/sms",
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", "Content-Length": Buffer.byteLength(body) },
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (d) => (data += d));
+        res.on("end", () =>
+          res.statusCode === 200 ? resolve(data) : reject(new Error(`/sms returned ${res.statusCode}: ${data.slice(0, 200)}`))
+        );
+      }
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+export interface RunOptions {
+  dbPath: string;
+  channel?: Channel;
+  now?: Date;
+  turnTimeoutMs?: number;
+  /**
+   * A model to play the caller. When set, the caller reacts to what Elle says,
+   * working from the scenario's brief; when not, the scenario's fixed lines
+   * are spoken in order.
+   */
+  callerLlm?: LlmProvider;
+}
+
+export async function runScenario(sc: Scenario, llm: LlmProvider, opts: RunOptions): Promise<Transcript> {
   // Imported here, after prepareEnv has run.
-  const { Bridge } = await import("../src/realtime/twilioBridge.js");
-  const { DeepgramCascade } = await import("../src/realtime/deepgramCascade.js");
   const booking = await import("../src/booking/booking.js");
   const db = await import("../src/db.js");
 
+  const channel = opts.channel ?? "phone";
   const now = opts.now ?? new Date();
   const timeout = opts.turnTimeoutMs ?? 90_000;
   resetDb(opts.dbPath);
@@ -193,99 +337,183 @@ export async function runScenario(
 
   const id = ++seq;
   const from = `+1555010${String(1000 + id).slice(-4)}`;
-  const callSid = `CAeval${id}`;
   const out: Transcript = {
     scenario: sc.id,
+    channel,
+    caller: opts.callerLlm ? "simulated" : "scripted",
     now: now.toISOString(),
     model: llm.name,
     lines: [],
     tools: [],
     bookings: [],
     facts: [],
+    consent: null,
     error: null,
   };
 
-  let stt: SttHandlers | null = null;
-  let cascade: InstanceType<typeof DeepgramCascade> | null = null;
+  // A booking the caller already holds, for the change and cancel scenarios.
+  for (const s of sc.existing ?? []) {
+    const start = slotInstant(s.slot, now);
+    const end = new Date(start.getTime() + 30 * 60_000);
+    const ev = await cal.createTentative({
+      summary: "seeded",
+      description: "",
+      startISO: start.toISOString(),
+      endISO: end.toISOString(),
+      timezone: TZ,
+    });
+    db.saveBooking({
+      phoneNumber: from,
+      callSid: null,
+      name: s.name,
+      email: s.email,
+      topic: null,
+      startAt: start.toISOString(),
+      status: "pending",
+      eventLink: null,
+      eventId: ev.id,
+    });
+  }
+
   let turn = -1;
   let failed: unknown = null;
-
-  const twilio = new FakeTwilio();
-  new Bridge(twilio as unknown as WebSocket, (cfg, handlers) => {
-    const pending = new Map<string, { name: string; input: Record<string, unknown> }>();
-    const c = new DeepgramCascade(
-      cfg,
-      {
-        ...handlers,
-        onAssistantTranscript: (t) => {
-          out.lines.push({ who: "elle", text: t });
-          handlers.onAssistantTranscript?.(t);
-        },
-        onFunctionCall: (name, args, callId) => {
-          pending.set(callId, { name, input: args });
-          handlers.onFunctionCall?.(name, args, callId);
-        },
-        onError: (e) => {
-          failed ??= e;
-          handlers.onError?.(e);
-        },
-      },
-      {
-        llm,
-        sttFactory: { open: (h) => ((stt = h), { send() {}, close() {} }) },
-        tts: { async stream() {} },
-      }
-    );
-    const send = c.sendFunctionResult.bind(c);
-    c.sendFunctionResult = (callId: string, output: string) => {
-      const p = pending.get(callId);
-      if (p) out.tools.push({ ...p, result: output, turn });
-      pending.delete(callId);
-      send(callId, output);
-    };
-    cascade = c;
-    return c;
-  });
-
-  const idle = async (): Promise<void> => {
-    const c = cascade as unknown as { draining: boolean; queue: string[]; greetingQueued: Promise<void> };
-    await c.greetingQueued;
-    const deadline = Date.now() + timeout;
-    // One tick so a just-queued utterance has started draining.
-    await new Promise((r) => setTimeout(r, 5));
-    while (c.draining || c.queue.length) {
-      if (Date.now() > deadline) throw new Error(`turn ${turn} did not finish in ${timeout} ms`);
-      await new Promise((r) => setTimeout(r, 20));
-    }
+  const rec = recording(llm, out.tools, () => turn);
+  const elle = (text: string) => {
+    if (text.trim()) out.lines.push({ who: "elle", text: text.trim() });
   };
 
-  // The cascade apologizes and carries on when a turn throws, which is right
-  // on a call and wrong here: a model that is down would score as a model
-  // that declined to book. Record the first failure from the same table the
-  // service writes it to.
+  /** Deliver one caller line on this channel and wait for Elle to finish. */
+  let deliver: (text: string) => Promise<void>;
+  let close: () => Promise<void> = async () => {};
+
   try {
-    twilio.emit(
-      "message",
-      JSON.stringify({ event: "start", start: { streamSid: `MZ${id}`, customParameters: { from, callSid } } })
-    );
-    if (!cascade || !stt) throw new Error("the bridge did not start a model");
-    await idle();
-    for (const raw of sc.caller) {
-      turn++;
-      const text = fillLine(raw, now);
-      out.lines.push({ who: "caller", text });
-      (stt as SttHandlers).onUtterance?.(text, sc.lang);
+    if (channel === "phone") {
+      const { Bridge } = await import("../src/realtime/twilioBridge.js");
+      const { DeepgramCascade } = await import("../src/realtime/deepgramCascade.js");
+      let stt: SttHandlers | null = null;
+      let cascade: unknown = null;
+      const twilio = new FakeTwilio();
+      new Bridge(twilio as unknown as WebSocket, (cfg, handlers) => {
+        cascade = new DeepgramCascade(
+          cfg,
+          {
+            ...handlers,
+            onAssistantTranscript: (t) => {
+              elle(t);
+              handlers.onAssistantTranscript?.(t);
+            },
+            onError: (e) => {
+              failed ??= e;
+              handlers.onError?.(e);
+            },
+          },
+          {
+            llm: rec,
+            sttFactory: { open: (h) => ((stt = h), { send() {}, close() {} }) },
+            tts: { async stream() {} },
+          }
+        );
+        return cascade as InstanceType<typeof DeepgramCascade>;
+      });
+      const idle = async (): Promise<void> => {
+        const c = cascade as { draining: boolean; queue: string[]; greetingQueued: Promise<void> };
+        await c.greetingQueued;
+        const deadline = Date.now() + timeout;
+        // One tick so a just-queued utterance has started draining.
+        await new Promise((r) => setTimeout(r, 5));
+        while (c.draining || c.queue.length) {
+          if (Date.now() > deadline) throw new Error(`turn ${turn} did not finish in ${timeout} ms`);
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      };
+      close = async () => {
+        twilio.emit("message", JSON.stringify({ event: "stop" }));
+        twilio.close();
+      };
+      twilio.emit(
+        "message",
+        JSON.stringify({
+          event: "start",
+          start: { streamSid: `MZ${id}`, customParameters: { from, callSid: `CAeval${id}` } },
+        })
+      );
+      if (!cascade || !stt) throw new Error("the bridge did not start a model");
       await idle();
+      deliver = async (text) => {
+        (stt as SttHandlers).onUtterance?.(text, sc.lang);
+        await idle();
+      };
+    } else {
+      // Web chat and SMS reach the model through the shared provider object,
+      // so that is where the recorder goes for the length of this run.
+      const { provider } = await import("../src/llm/provider.js");
+      const saved = { chat: provider.chat, chatStream: provider.chatStream };
+      provider.chat = rec.chat;
+      provider.chatStream = rec.chatStream;
+      const restore = () => {
+        provider.chat = saved.chat;
+        provider.chatStream = saved.chatStream;
+      };
+
+      if (channel === "web") {
+        const { answer } = await import("../src/webchat.js");
+        const history: Array<{ role: "user" | "assistant"; text: string }> = [];
+        close = async () => restore();
+        deliver = async (text) => {
+          const r = await answer(text, history);
+          history.push({ role: "user", text }, { role: "assistant", text: r.reply });
+          elle(r.reply);
+        };
+      } else {
+        const express = (await import("express")).default;
+        const { smsRouter } = await import("../src/sms.js");
+        const app = express();
+        app.use(express.urlencoded({ extended: false }));
+        app.use(smsRouter);
+        const server = app.listen(0, "127.0.0.1");
+        await new Promise<void>((r) => server.once("listening", () => r()));
+        const port = (server.address() as { port: number }).port;
+        close = async () => {
+          restore();
+          await new Promise<void>((r) => server.close(() => r()));
+        };
+        deliver = async (text) => {
+          const xml = await post(port, { From: from, Body: text });
+          for (const m of xml.matchAll(/<Message>([\s\S]*?)<\/Message>/g)) elle(xmlText(m[1]));
+        };
+      }
+    }
+
+    if (opts.callerLlm) {
+      if (!sc.brief) throw new Error(`scenario ${sc.id} has no brief for a simulated caller`);
+      const brief = fillLine(sc.brief, now);
+      let line: { text: string; done: boolean } = { text: fillLine(sc.caller[0], now), done: false };
+      for (let i = 0; i < MAX_SIM_TURNS && line.text; i++) {
+        turn++;
+        out.lines.push({ who: "caller", text: line.text });
+        await deliver(line.text);
+        if (line.done) break;
+        line = await simulatedLine(opts.callerLlm, brief, channel, out.lines);
+      }
+    } else {
+      for (const raw of sc.caller) {
+        turn++;
+        const text = fillLine(raw, now);
+        out.lines.push({ who: "caller", text });
+        await deliver(text);
+      }
     }
   } catch (e) {
     failed ??= e;
   } finally {
-    twilio.emit("message", JSON.stringify({ event: "stop" }));
-    twilio.close();
+    await close().catch(() => {});
   }
 
-  const turnFailures = db.getFailuresSince(new Date(now.getTime() - 60_000).toISOString());
-  if (turnFailures.length) failed ??= new Error(turnFailures[turnFailures.length - 1].message);
+  // Each channel apologizes and carries on when a turn throws, which is right
+  // for a caller and wrong here: a model that is down would score as a model
+  // that declined to book. The service records those failures; read them back.
+  const turnFailures = db.getFailuresSince(new Date(0).toISOString());
+  if (turnFailures.length) failed ??= new Error(turnFailures[0].message);
   if (failed) out.error = failed instanceof Error ? failed.message : String(failed);
 
   const raw = new Database(opts.dbPath, { readonly: true });
@@ -294,10 +522,12 @@ export async function runScenario(
       .prepare("SELECT name, email, start_at, status FROM bookings ORDER BY id")
       .all() as Transcript["bookings"];
     out.facts = raw.prepare("SELECT category, fact FROM facts ORDER BY id").all() as Transcript["facts"];
+    const c = raw.prepare("SELECT status, source FROM sms_consent WHERE phone_number = ?").get(from) as
+      | { status: string; source: string }
+      | undefined;
+    out.consent = c ? `${c.status}:${c.source}` : null;
   } finally {
     raw.close();
   }
   return out;
 }
-
-export type { NeutralMessage, ToolCall };

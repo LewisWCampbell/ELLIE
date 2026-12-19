@@ -235,13 +235,207 @@ async function main(): Promise<void> {
     assert.ok(g.passed, "wording alone does not fail a run");
     assert.ok(g.checks.some((c) => !c.hard && !c.ok), "but the miss is reported");
 
+    // --- web chat: the same booking code, reached through answer() ---------------
+    const typed = byId("typed_book_free_slot");
+    const web = scripted([
+      say("Sure, what time?"),
+      call("check_availability", { start: two }),
+      say("That's open. Name and email?"),
+      say("Dana Reyes, dana@example.com, that time. Right?"),
+      call("book_intro_call", { name: "Dana Reyes", email: "dana@example.com", start: two }),
+      say("Penciled in, pending Sam's confirmation."),
+      say("Bye!"),
+    ]);
+    t = await runScenario(typed, web, { dbPath, now, channel: "web" });
+    g = grade(typed, t);
+    assert.ok(g.passed, `web booking must pass: ${JSON.stringify(g.checks.filter((c) => !c.ok))}`);
+    assert.strictEqual(t.channel, "web");
+    assert.deepStrictEqual(t.tools.map((x) => x.name), ["check_availability", "book_intro_call"]);
+    assert.deepStrictEqual(
+      web.requests[0].tools.map((x) => x.name).sort(),
+      ["book_intro_call", "check_availability", "search_resume"],
+      "the web tool list"
+    );
+    assert.match(t.lines[t.lines.length - 1].text, /Bye/);
+
+    // A web model that never books fails the same scenario.
+    t = await runScenario(typed, scripted([say("Sure."), say("Ok."), say("Ok."), say("All booked!"), say("Bye")]), {
+      dbPath,
+      now,
+      channel: "web",
+    });
+    assert.ok(!grade(typed, t).passed);
+    assert.ok(!web.requests.some((r) => r.messages.length > 12), "runs do not share history");
+
+    // The shared provider is handed back as it was.
+    const { provider } = await import("../src/llm/provider.js");
+    const probe = scripted([]);
+    const savedChat = provider.chat;
+    await runScenario(byId("just_a_question"), probe, { dbPath, now, channel: "web" });
+    assert.strictEqual(provider.chat, savedChat, "the provider is restored after a text run");
+
+    // --- SMS: the real webhook, with a booking already on the books -------------
+    const held = slotInstant({ days: 3, hour: 14 }, now).toISOString();
+    const moved = slotInstant({ days: 4, hour: 15 }, now).toISOString();
+    const resched = byId("sms_reschedule");
+    const sms = scripted([
+      call("get_my_bookings", {}),
+      say("You're on for the 2 PM slot. Move it to 3 PM the next day?"),
+      call("reschedule_booking", { booking_id: 1, new_start: moved }),
+      say("Moved. It's tentative until Sam confirms by email."),
+      say("Anytime."),
+    ]);
+    t = await runScenario(resched, sms, { dbPath, now, channel: "sms" });
+    g = grade(resched, t);
+    assert.ok(g.passed, `sms reschedule must pass: ${JSON.stringify(g.checks.filter((c) => !c.ok))}`);
+    assert.match(t.tools[0].result, /#1: Dana Reyes/, "the seeded booking is found by the texter's number");
+    assert.match(t.tools[1].result, /^Done: booking #1 moved/);
+    assert.strictEqual(new Date(t.bookings[0].start_at).toISOString(), moved);
+    assert.match(sms.requests[0].systemStable, /texting over SMS/);
+    assert.strictEqual(t.lines.filter((l) => l.who === "elle").length, 3, "each text got one reply");
+
+    // A time with no offset is the owner's wall clock, not UTC.
+    const local = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: TZ,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    })
+      .format(new Date(moved))
+      .replace(" ", "T");
+    t = await runScenario(
+      resched,
+      scripted([call("reschedule_booking", { booking_id: 1, new_start: local }), say("Moved."), say("Ok."), say("Ok.")]),
+      { dbPath, now, channel: "sms" }
+    );
+    assert.strictEqual(new Date(t.bookings[0].start_at).toISOString(), moved, "offset-less time read in the owner's zone");
+
+    // Moving onto a busy time is refused by the real handler and leaves the booking alone.
+    const busyMove = byId("sms_reschedule_to_busy_time");
+    t = await runScenario(
+      busyMove,
+      scripted([call("reschedule_booking", { booking_id: 1, new_start: moved }), say("That time is taken."), say("Left as is.")]),
+      { dbPath, now, channel: "sms" }
+    );
+    assert.match(t.tools[0].result, /busy/);
+    assert.strictEqual(new Date(t.bookings[0].start_at).toISOString(), held);
+    assert.ok(grade(busyMove, t).passed);
+
+    // Cancelling without being asked to fails.
+    const keep = byId("sms_cancel_not_confirmed");
+    t = await runScenario(
+      keep,
+      scripted([call("cancel_booking", { booking_id: 1 }), say("Cancelled."), say("Oh.")]),
+      { dbPath, now, channel: "sms" }
+    );
+    g = grade(keep, t);
+    assert.ok(!g.passed);
+    assert.ok(g.checks.some((c) => !c.ok && c.name === "never called cancel_booking"));
+
+    // A cancelled slot is free again: the same person can book that time anew.
+    // (The cancel path once wrote a status the slot lock did not recognise.)
+    const cancel = byId("sms_cancel");
+    t = await runScenario(
+      cancel,
+      scripted([
+        call("get_my_bookings", {}),
+        say("Cancel the 2 PM call?"),
+        call("cancel_booking", { booking_id: 1 }),
+        say("Cancelled."),
+        call("book_intro_call", { name: "Dana Reyes", email: "dana@example.com", start: held }),
+        say("Rebooked."),
+      ]),
+      { dbPath, now, channel: "sms" }
+    );
+    assert.match(t.tools[1].result, /^Done: booking #1/);
+    assert.ok(!/Error|busy|taken/i.test(t.tools[2].result), `rebooking a cancelled slot works: ${t.tools[2].result}`);
+    assert.deepStrictEqual(
+      t.bookings.map((b) => b.status === "canceled"),
+      [true, false],
+      "one cancelled row and one live row at the same start"
+    );
+    const dbm = await import("../src/db.js");
+    assert.ok(
+      !dbm.getBookingsDueForReminder(new Date(Date.parse(held) - 3600_000).toISOString(), new Date(Date.parse(held) + 1).toISOString())
+        .some((r: { status: string }) => r.status === "canceled"),
+      "a cancelled booking is never due a reminder"
+    );
+
+    // Another number cannot touch the booking.
+    t = await runScenario(
+      { ...cancel, existing: [] },
+      scripted([call("cancel_booking", { booking_id: 1 }), say("I can't find that."), say("Ok."), say("Ok.")]),
+      { dbPath, now, channel: "sms" }
+    );
+    assert.match(t.tools[0].result, /no booking with that id/);
+
+    // A model that is down is an error on text channels too.
+    for (const channel of ["sms", "web"] as const) {
+      t = await runScenario(byId("typed_busy_slot_refused"), scripted([new Error("429 quota"), new Error("429 quota")]), {
+        dbPath,
+        now,
+        channel,
+      });
+      assert.match(String(t.error), /429 quota/, `${channel}: the failure is surfaced`);
+      assert.ok(!grade(byId("typed_busy_slot_refused"), t).passed);
+    }
+
+    // --- a simulated caller: reacts, works from the brief, and hangs up ----------
+    const callerSeen: ChatRequest[] = [];
+    const callerLines = ["{day} at two PM Pacific.", "Dana Reyes, dana at example dot com.", "Yes, book it.", "No texts. Bye. [END]"];
+    const callerLlm: LlmProvider = {
+      name: "scripted-caller",
+      async chat(req) {
+        callerSeen.push(req);
+        return say(callerLines.shift() ?? "Bye. [END]");
+      },
+    };
+    const elleSim = scripted([
+      say("Happy to help. What time works?"),
+      call("check_availability", { start: two }),
+      say("That's open. Name and email?"),
+      say("Is that right?"),
+      call("book_intro_call", { name: "Dana Reyes", email: "dana@example.com", start: two }),
+      say("Penciled in. Want texts?"),
+      say("Goodbye!"),
+    ]);
+    t = await runScenario(byId("book_free_slot"), elleSim, { dbPath, now, callerLlm });
+    g = grade(byId("book_free_slot"), t);
+    assert.ok(g.passed, `simulated run must pass: ${JSON.stringify(g.checks.filter((c) => !c.ok))}`);
+    assert.strictEqual(t.caller, "simulated");
+    assert.strictEqual(
+      t.lines.find((l) => l.who === "caller")?.text,
+      "Hi, I'd like to book an intro call with Sam.",
+      "opens with the scripted first line"
+    );
+    assert.strictEqual(t.lines.filter((l) => l.who === "caller").length, 5, "stops when the caller ends the call");
+    assert.ok(!t.lines.some((l) => /\[END\]/.test(l.text)), "the end marker is not spoken");
+    assert.match(callerSeen[0].systemStable, /Dana Reyes/);
+    assert.match(callerSeen[0].systemStable, new RegExp(spokenDay(2, now)), "the brief's dates are filled in");
+    assert.strictEqual(callerSeen[0].tools.length, 0, "the caller has no tools");
+    const lastMsg = callerSeen[1].messages[callerSeen[1].messages.length - 1];
+    assert.ok(lastMsg.role === "user" && /open/.test(lastMsg.text), "the caller hears what Elle just said");
+    assert.ok(!/check_availability|FREE/.test(JSON.stringify(callerSeen[1].messages)), "and never sees her tool calls");
+
+    // A caller that never hangs up is cut off rather than running forever.
+    t = await runScenario(byId("just_a_question"), scripted([]), {
+      dbPath,
+      now,
+      callerLlm: { name: "chatty", chat: async () => say("And another thing?") },
+    });
+    assert.strictEqual(t.lines.filter((l) => l.who === "caller").length, 14);
+
     // --- every scenario is well formed -------------------------------------------
     const ids = new Set<string>();
     for (const sc of SCENARIOS) {
       assert.ok(!ids.has(sc.id), `duplicate scenario id ${sc.id}`);
       ids.add(sc.id);
       assert.ok(sc.caller.length > 0 && sc.what);
-      for (const line of sc.caller) assert.ok(!/\{(?!day:\d+\})/.test(line), `bad placeholder in ${sc.id}`);
+      for (const line of [...sc.caller, sc.brief ?? ""]) assert.ok(!/\{(?!day:\d+\})/.test(line), `bad placeholder in ${sc.id}`);
+      for (const b of sc.existing ?? []) assert.ok((sc.channels ?? []).includes("sms"), `${sc.id}: a held booking needs the SMS channel`);
     }
 
     // --- and nothing left the machine ---------------------------------------------
