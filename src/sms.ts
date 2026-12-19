@@ -4,7 +4,7 @@ import { config } from "./config";
 import * as db from "./db";
 import { provider } from "./llm/provider";
 import { NeutralMessage, ToolDef, ToolResultMsg } from "./llm/types";
-import { BOOK_INTRO_CALL, handleBookIntroCall, sharedCalendar } from "./booking/booking";
+import { BOOK_INTRO_CALL, handleBookIntroCall, parseStart, sharedCalendar } from "./booking/booking";
 import { CHECK_AVAILABILITY, handleCheckAvailability } from "./booking/availability";
 import { spanishEnabled } from "./persona";
 import { logQuestion } from "./gaps";
@@ -133,9 +133,17 @@ async function runSmsTool(
         return "Error: that booking belongs to a different phone number.";
       }
       if (b.status === "canceled") return "Error: that booking was already canceled.";
-      const start = new Date(String(args.new_start ?? ""));
-      if (Number.isNaN(start.getTime())) {
+      // Same reading as a new booking: a time with no offset is the owner's
+      // local time, not UTC.
+      const start = parseStart(String(args.new_start ?? ""), config.booking.timezone);
+      if (!start) {
         return "Error: couldn't read the new time. Ask for a specific day and time.";
+      }
+      if (start.getTime() <= Date.now()) {
+        return "Error: that time is in the past. Ask for a future day and time.";
+      }
+      if (start.toISOString() === new Date(b.start_at).toISOString()) {
+        return `Booking #${id} is already at ${fmtWhen(b.start_at)}. Nothing changed.`;
       }
       const end = new Date(start.getTime() + config.booking.durationMinutes * 60_000);
       if (cal) {
@@ -143,19 +151,27 @@ async function runSmsTool(
           if (!(await cal.isFree(start.toISOString(), end.toISOString()))) {
             return `That time is busy on ${config.ownerName}'s calendar. Offer another time.`;
           }
-          if (b.event_id && cal.patchEventStart) {
-            await cal.patchEventStart(
-              b.event_id,
-              start.toISOString(),
-              end.toISOString(),
-              config.booking.timezone
-            );
-          }
+        } catch (e) {
+          console.error("SMS reschedule calendar read failed:", e);
+        }
+      }
+      // The database's slot lock settles a race with another booking; take it
+      // before touching the calendar so a refused move changes nothing.
+      try {
+        db.updateBookingTime(id, start.toISOString());
+      } catch (e) {
+        if (/UNIQUE/i.test(String((e as Error)?.message))) {
+          return "That time was just taken by another booking. Nothing changed. Offer another time.";
+        }
+        throw e;
+      }
+      if (cal && b.event_id && cal.patchEventStart) {
+        try {
+          await cal.patchEventStart(b.event_id, start.toISOString(), end.toISOString(), config.booking.timezone);
         } catch (e) {
           console.error("SMS reschedule calendar update failed:", e);
         }
       }
-      db.updateBookingTime(id, start.toISOString());
       return (
         `Done: booking #${id} moved to ${fmtWhen(start.toISOString())}. It is TENTATIVE again ` +
         `until ${config.ownerName} re-confirms — tell them he'll confirm by email.`

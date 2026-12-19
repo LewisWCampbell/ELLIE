@@ -97,7 +97,7 @@ into a fresh database twice and proves the transcript doesn't duplicate.
 
 ```bash
 npm test                  # type check, every offline suite, docs check; also runs in CI
-npm run eval              # scripted callers against the configured model, graded on
+npm run eval              # callers on phone, SMS and web chat against the configured model, graded on
                           # what she booked and which tools she called (docs/evals.md)
 ```
 

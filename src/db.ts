@@ -129,11 +129,15 @@ for (const [col, decl] of [
  * INSERT throws instead of double-booking — which is the only place that can
  * settle it correctly, since the two callers may be on different instances.
  *
- * Cancelled bookings are excluded so a freed slot can be taken again.
+ * Cancelled bookings are excluded so a freed slot can be taken again. The
+ * cancel path writes the status as 'canceled'; the first version of this index
+ * excluded only 'cancelled', so a slot cancelled by text stayed locked. That
+ * index is dropped and replaced by one that accepts either spelling.
  */
 db.exec(`
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_slot
-    ON bookings(start_at) WHERE status != 'cancelled';
+  DROP INDEX IF EXISTS idx_bookings_slot;
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_bookings_live_slot
+    ON bookings(start_at) WHERE status NOT IN ('canceled', 'cancelled');
 `);
 
 // Migration for databases created before bookings.event_id existed.
@@ -675,7 +679,7 @@ const dueRemindersStmt = db.prepare(
   `SELECT id, phone_number, name, email, start_at, status
      FROM bookings
     WHERE reminder_sent_at IS NULL
-      AND status != 'cancelled'
+      AND status NOT IN ('canceled', 'cancelled')
       AND start_at > ?
       AND start_at <= ?
     ORDER BY start_at ASC
