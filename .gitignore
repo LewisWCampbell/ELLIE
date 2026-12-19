@@ -28,3 +28,6 @@ __pycache__/
 
 # Per-project GCP settings; the .example is committed.
 training/gcp/gcp.env
+
+# Conversation eval output: transcripts and the service log of each run.
+evals/out/

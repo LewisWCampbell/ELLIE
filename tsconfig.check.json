@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "rootDir": ".", "noEmit": true },
+  "include": ["src/**/*", "evals/**/*"],
+  "exclude": ["src/**/*.verify.ts"]
+}

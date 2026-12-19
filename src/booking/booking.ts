@@ -46,11 +46,20 @@ export interface BookingContext {
 }
 
 // One calendar client per process; null when booking isn't configured.
-const defaultCalendar: CalendarClient | null = createCalendarClient();
+let defaultCalendar: CalendarClient | null = createCalendarClient();
 
 /** The process-wide calendar client (null when booking isn't configured). */
 export function sharedCalendar(): CalendarClient | null {
   return defaultCalendar;
+}
+
+/**
+ * Replace the process-wide calendar. For the conversation evals, which drive
+ * the real phone bridge and need its tools to hit a fake calendar; nothing in
+ * the running service calls this.
+ */
+export function setSharedCalendar(cal: CalendarClient | null): void {
+  defaultCalendar = cal;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -126,7 +135,7 @@ const MAX_LEAD_DAYS = 365;
 export async function handleBookIntroCall(
   args: Record<string, unknown>,
   ctx: BookingContext = {},
-  cal: CalendarClient | null = defaultCalendar
+  cal: CalendarClient | null = sharedCalendar()
 ): Promise<string> {
   const name = String(args.name ?? "").trim();
   const email = String(args.email ?? "").trim();
