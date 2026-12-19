@@ -19,7 +19,7 @@ voice-previews/
 tools/svg/
 
 # Private content: lives in the working tree and in deploys, never in git.
-knowledge/
+/knowledge/
 course/
 
 # Python bytecode from the training tools.
