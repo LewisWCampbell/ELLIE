@@ -96,6 +96,12 @@ vendors, and each one pins behaviour that once broke or must never break.
 into a fresh database twice and proves the transcript doesn't duplicate.
 
 ```bash
+npm test                  # type check, every offline suite, docs check; also runs in CI
+npm run eval              # scripted callers against the configured model, graded on
+                          # what she booked and which tools she called (docs/evals.md)
+```
+
+```bash
 npm run check:calendar    # asks the DEPLOYED service to test its own calendar
 npm run check:calls       # who called: Twilio's record, then Elle's transcripts
 npm run check:docs        # does the documentation still match the code

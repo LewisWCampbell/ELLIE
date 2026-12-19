@@ -32,6 +32,9 @@
     "verify:greeting": "tsx src/greeting.verify.ts",
     "verify:gaps": "tsx src/gaps.verify.ts",
     "verify:daily": "tsx src/daily.verify.ts",
+    "verify:evals": "tsx evals/evals.verify.ts",
+    "test": "node tools/test-all.mjs",
+    "eval": "tsx evals/run.ts",
     "check:docs": "tsx tools/check-docs.ts"
   },
   "repository": {
