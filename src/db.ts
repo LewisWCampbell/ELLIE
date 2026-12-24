@@ -75,6 +75,15 @@ db.exec(`
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS recordings (
+    call_sid TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    path TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
   CREATE TABLE IF NOT EXISTS sms_consent (
     phone_number TEXT PRIMARY KEY,
     status TEXT NOT NULL,
@@ -866,4 +875,51 @@ export function getBookingsStartingBetween(fromISO: string, untilISO: string): B
  */
 function sqliteTime(iso: string): string {
   return iso.replace("T", " ").replace(/\.\d+Z?$/, "").replace(/Z$/, "");
+}
+
+// --- call recordings ---------------------------------------------------------
+
+/**
+ * What became of each call's recording: "saved", "partial" (the service shut
+ * down mid-call and what existed was kept), "empty" (no audio ever arrived) or
+ * "failed". The audio itself is in the recordings bucket; this is the account
+ * of it, so a missing recording is a row that says so, never an absence.
+ */
+export interface RecordingRow {
+  call_sid: string;
+  status: string;
+  path: string | null;
+  duration_ms: number;
+  error: string | null;
+  created_at: string;
+}
+
+const saveRecordingStmt = db.prepare(
+  `INSERT INTO recordings (call_sid, status, path, duration_ms, error)
+   VALUES (@callSid, @status, @path, @durationMs, @error)
+   ON CONFLICT(call_sid) DO UPDATE SET
+     status = excluded.status, path = excluded.path,
+     duration_ms = excluded.duration_ms, error = excluded.error`
+);
+
+export function saveRecordingOutcome(r: {
+  callSid: string;
+  status: string;
+  path: string | null;
+  durationMs: number;
+  error: string | null;
+}): void {
+  saveRecordingStmt.run({ ...r, error: r.error ? r.error.slice(0, 500) : null });
+}
+
+const recordingStmt = db.prepare("SELECT * FROM recordings WHERE call_sid = ?");
+
+export function getRecording(callSid: string): RecordingRow | undefined {
+  return recordingStmt.get(callSid) as RecordingRow | undefined;
+}
+
+const callStmt = db.prepare("SELECT call_sid, phone_number, started_at, ended_at FROM calls WHERE call_sid = ?");
+
+export function getCall(callSid: string): CallRow | undefined {
+  return callStmt.get(callSid) as CallRow | undefined;
 }

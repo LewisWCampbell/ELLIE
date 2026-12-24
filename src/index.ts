@@ -14,7 +14,8 @@ import { voiceRouter } from "./voice";
 import { realtimeRouter } from "./realtime/route";
 import { smsRouter } from "./sms";
 import { telegramRouter } from "./telegram";
-import { createMediaWss } from "./realtime/twilioBridge";
+import { createMediaWss, flushRecordings } from "./realtime/twilioBridge";
+import { recordingActive, recordingMisconfigured } from "./recording/blob";
 import { currentRealtimeFactory } from "./realtime/factory";
 import { webRouter, createPairingWss } from "./web";
 import { adminRouter } from "./admin";
@@ -216,6 +217,14 @@ startArchive();
 server.listen(config.port, () => {
   console.log(`LetsTalk listening on port ${config.port} (voice mode: ${config.voiceMode})`);
   console.log(`Public URL: ${config.publicUrl}`);
+  if (recordingMisconfigured()) {
+    console.error("RECORDING_ENABLED=true but RECORDING_BUCKET is not set: calls are NOT being recorded.");
+  } else if (recordingActive()) {
+    console.log(`Call recording: on, gs://${config.recording.bucket}/${config.recording.prefix}`);
+    if (config.voiceMode !== "realtime") {
+      console.error("Call recording covers the realtime voice path only; calls on /voice are NOT recorded.");
+    }
+  }
   if (config.voiceMode === "realtime") {
     console.log(`Realtime provider: ${config.realtimeProvider}`);
     console.log(`Twilio voice webhook: ${config.publicUrl}/voice-realtime`);
@@ -248,12 +257,19 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
     if (shuttingDown) return;
     shuttingDown = true;
     const done = (): void => process.exit(0);
-    if (!archiveEnabled()) return done();
-    console.log("[archive] flushing before shutdown");
     // Bounded: a hung upload must not hold the container open until it is
     // killed anyway, which would lose the flush AND delay the deploy.
-    const bail = setTimeout(done, 4000);
+    const bail = setTimeout(done, 8000);
     bail.unref?.();
-    void flushAll().finally(done);
+    const work: Array<Promise<unknown>> = [];
+    if (recordingActive()) {
+      console.log("[recording] saving calls in progress before shutdown");
+      work.push(flushRecordings());
+    }
+    if (archiveEnabled()) {
+      console.log("[archive] flushing before shutdown");
+      work.push(flushAll());
+    }
+    void Promise.allSettled(work).finally(done);
   });
 }

@@ -110,7 +110,7 @@ npm run verify:knowledge   # chunking + BM25 retrieval
 npm run verify:booking     # tentative holds, busy slots, lead capture
 npm run verify:calendar    # Calendar REST client, incl. the guest fallback
 npm run verify:policy      # abuse tier escalation
-npm run verify:recording   # WAV framing + sidecar</pre></div>
+npm run verify:recording   # whole calls recorded, retries, playback</pre></div>
 <p>Every suite fakes its network dependencies (Twilio socket, speech streams, the LLM) and
 exercises the real orchestration logic. The discipline: anything tricky enough to have broken
 once gets an offline assertion so it can't silently break twice.</p>
@@ -160,7 +160,7 @@ Names and purposes only, secrets are set via Secret Manager, never written down:
 <tr><td><code>TELEGRAM_OWNER_ID</code></td><td>The single account the intake channel obeys.</td></tr>
 <tr><td><code>ADMIN_TOKEN</code></td><td><span class="pill">SECRET</span> Enables the admin views; absent = they 404.</td></tr>
 <tr><td><code>ABUSE_*</code></td><td>Repeat-caller thresholds, window, and the limited-tier duration cap.</td></tr>
-<tr><td><code>RECORDING_*</code></td><td>Off-by-default call recording: enable flag, GCS bucket, prefix.</td></tr>
+<tr><td><code>RECORDING_*</code></td><td>Recording of every call: enable flag, GCS bucket, prefix. Off until <code>./tools/enable-recording.sh --apply</code>; when on, the greeting opens with a spoken notice and the calls page plays each call back.</td></tr>
 <tr><td><code>QUERY_LOG</code></td><td>Set to <code>0</code> to stop logging questions for the gap report; default on.</td></tr>
 <tr><td><code>DAILY_UPDATE</code> · <code>DAILY_UPDATE_HOUR</code></td><td>The owner's daily update on the intake channel. <code>0</code> turns it off; the hour is local to <code>BOOKING_TIMEZONE</code>, default <code>8</code>.</td></tr>
 <tr><td><code>GAP_MIN_SCORE</code> · <code>GAP_RETENTION_DAYS</code> · <code>GAP_DIGEST_DAYS</code></td><td>What counts as unanswered, how long questions are kept, and how often the digest goes out (<code>0</code> = never).</td></tr>

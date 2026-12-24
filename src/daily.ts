@@ -28,6 +28,8 @@ export interface DailyReport {
   today: db.BookingRow[];
   pending: number;
   failures: { total: number; byChannel: Record<string, number>; latest: string | null };
+  /** Null when recording is off. `missing` are calls with no saved recording. */
+  recordings: { saved: number; missing: number; of: number } | null;
   /** Set when the instance is younger than the window, so counts may be short. */
   restartedAt: Date | null;
 }
@@ -81,11 +83,34 @@ export function dailyReport(now = new Date(), uptimeSeconds = process.uptime()):
   }
 
   const queries = db.getQueriesSince(since);
-  const failures = db.getFailuresSince(since);
+  // A lost recording is not a failed reply; it is counted under recordings below.
+  const failures = db.getFailuresSince(since).filter((f) => f.channel !== "recording");
   const byChannel: Record<string, number> = {};
   for (const f of failures) byChannel[f.channel] = (byChannel[f.channel] ?? 0) + 1;
 
+  // Ended calls only: a call still in progress has no recording yet. A call
+  // with no outcome row at all counts as missing unless the instance restarted
+  // since, in which case the row may simply not have survived.
+  let recordings: DailyReport["recordings"] = null;
+  if (config.recording.enabled) {
+    const restarted = uptimeSeconds * 1000 < DAY_MS;
+    let saved = 0;
+    let missing = 0;
+    let of = 0;
+    for (const c of calls) {
+      if (!c.ended_at) continue;
+      const r = db.getRecording(c.call_sid);
+      if (!r && restarted) continue;
+      if (r?.status === "empty") continue;
+      of++;
+      if (r && (r.status === "saved" || r.status === "partial")) saved++;
+      else missing++;
+    }
+    recordings = { saved, missing, of };
+  }
+
   return {
+    recordings,
     dayLabel: localDay(now),
     calls: {
       count: calls.length,
@@ -121,6 +146,13 @@ export function formatDailyReport(r: DailyReport): string {
     lines.push("Those people got an apology in place of an answer.");
     if (r.failures.latest) lines.push(`Latest error: ${r.failures.latest.slice(0, 200)}`);
   }
+  if (r.recordings?.missing) {
+    lines.push("");
+    lines.push(
+      `PROBLEM: ${plural(r.recordings.missing, "call")} of ${r.recordings.of} in the last 24 hours ` +
+        `${r.recordings.missing === 1 ? "was" : "were"} NOT recorded. The calls page names each one.`
+    );
+  }
 
   const quiet =
     !r.calls.count && !r.texts.messages && !r.webQuestions && !r.booked.length && !r.questions.total;
@@ -134,6 +166,9 @@ export function formatDailyReport(r: DailyReport): string {
       ? ` (${r.calls.minutes} min, ${plural(r.calls.callers, "caller")})`
       : "";
     lines.push(`  Calls     ${r.calls.count}${callDetail}`);
+    if (r.recordings && r.recordings.of) {
+      lines.push(`  Recorded  ${r.recordings.saved} of ${r.recordings.of}`);
+    }
     lines.push(
       `  Texts     ${r.texts.messages}${r.texts.messages ? ` from ${plural(r.texts.people, "person", "people")}` : ""}`
     );
