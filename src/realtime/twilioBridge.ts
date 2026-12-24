@@ -3,21 +3,32 @@ import { config } from "../config";
 import * as db from "../db";
 import { openAIRealtimeFactory } from "./openaiRealtime";
 import { RealtimeFactory, RealtimeModel, RealtimeTool } from "./types";
-import { personaCore, personaContext, SEARCH_RESUME, SPANISH_INVITE, spanishEnabled } from "../persona";
+import { personaCore, personaContext, SEARCH_RESUME, spanishInvite, spanishEnabled } from "../persona";
 import { searchKnowledge, formatRetrieved } from "../knowledge";
 import { CallSession, classifyShowUrl, createSession, endSession, isPaired, pushWebEvent, pushFactsSnapshot } from "../sessions";
 import { notifyCallEnded } from "../notify";
 import { verifyMediaToken } from "./route";
 import { CallerTier, limitedNote } from "../callerPolicy";
 import { CallRecorder } from "../recording/recorder";
-import { BlobStore, createBlobStore } from "../recording/blob";
+import { recordingActive, recordingMisconfigured, recordingStore } from "../recording/blob";
+import { noteUnrecorded, pendingRecordings, saveRecording } from "../recording/save";
 import { BOOK_INTRO_CALL, handleBookIntroCall } from "../booking/booking";
 import { CHECK_AVAILABILITY, handleCheckAvailability } from "../booking/availability";
 import { sendConsentConfirmation } from "../sms";
 import { logQuestion } from "../gaps";
 
-// One store for the process; null when recording is disabled/unconfigured.
-const blobStore: BlobStore | null = createBlobStore();
+/** Calls in progress on this instance, so shutdown can keep what they have recorded. */
+const liveBridges = new Set<Bridge>();
+
+/**
+ * Save the recording of every call still in progress, and wait for uploads
+ * already under way. Called on shutdown: a deploy in the middle of a call
+ * would otherwise take that call's audio with it.
+ */
+export async function flushRecordings(): Promise<void> {
+  for (const b of liveBridges) b.saveRecordingNow(true);
+  await pendingRecordings();
+}
 
 /**
  * Bridges a Twilio Media Stream (bidirectional call audio over WebSocket) to
@@ -154,6 +165,8 @@ export class Bridge {
   private silenceTimer: NodeJS.Timeout | null = null;
   private recorder: CallRecorder | null = null;
   private recordingFinalized = false;
+  /** The opening line as spoken, kept with the recording as proof of notice. */
+  private recordingNoticeSaid = "";
   /** Approx. ms of bot audio actually sent to Twilio since the current utterance began. */
   private playedMs = 0;
   /** Wall-clock time Elle's current reply started speaking, for the barge-in grace window. */
@@ -184,7 +197,7 @@ export class Bridge {
       if (this.silenceTimer) clearTimeout(this.silenceTimer);
       this.clearAudio();
       this.rs?.close();
-      void this.finalizeRecording();
+      this.saveRecordingNow();
       this.reportCall();
       if (this.callSid) endSession(this.callSid);
     });
@@ -248,6 +261,10 @@ export class Bridge {
     while (this.paceSent < due && this.audioQueue.length > 0) {
       const b64 = this.audioQueue.shift() as string;
       this.sendTwilio({ event: "media", streamSid: this.streamSid, media: { payload: b64 } });
+      // Recorded as it is sent, not as it is generated: speech that was cut
+      // off by the caller interrupting never reached them, so it is not in
+      // the recording either.
+      this.recorder?.pushBot(Buffer.from(b64, "base64"));
       // G.711 μ-law @ 8 kHz = 8 bytes per millisecond of audio.
       const ms = Buffer.from(b64, "base64").length / 8;
       this.playedMs += Math.round(ms);
@@ -269,32 +286,29 @@ export class Bridge {
   }
 
   /**
-   * Render the captured audio to a stereo WAV and upload it plus a JSON sidecar
-   * (metadata + transcript) to blob storage. Fire-and-forget on hang-up; runs at
-   * most once per call and never throws into the socket teardown.
+   * Hand the captured audio to the saver. Runs at most once per call and never
+   * throws into the socket teardown; the saver retries and records the outcome.
    */
-  private async finalizeRecording(): Promise<void> {
-    if (this.recordingFinalized || !blobStore || !this.recorder) return;
+  saveRecordingNow(partial = false): void {
+    // Only a stream that was accepted and started is a call to account for.
+    if (this.recordingFinalized || !liveBridges.delete(this)) return;
     this.recordingFinalized = true;
-    const rec = this.recorder;
-    if (rec.isEmpty) return;
-    try {
-      const date = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-      const base = `${config.recording.prefix}/${date}/${this.callSid}`;
-      const uri = await blobStore.put(`${base}.wav`, rec.toWav(), "audio/wav");
-      const meta = {
-        callSid: this.callSid,
-        from: this.from,
-        tier: this.tier,
-        durationMs: rec.durationMs,
-        recordedAt: new Date().toISOString(),
-        transcript: db.getTranscripts(this.callSid),
-      };
-      await blobStore.put(`${base}.json`, Buffer.from(JSON.stringify(meta, null, 2)), "application/json");
-      console.log(`Recorded call ${this.callSid} -> ${uri} (${rec.durationMs} ms)`);
-    } catch (e) {
-      console.error("Recording upload failed:", e);
+    const store = recordingStore();
+    if (!store || !this.recorder) {
+      // Switched on with nowhere to write: the call happened unrecorded, and
+      // that has to be on the record rather than a recording that isn't there.
+      if (recordingMisconfigured()) noteUnrecorded(this.callSid, "recording is on but RECORDING_BUCKET is not set");
+      return;
     }
+    void saveRecording(store, {
+      callSid: this.callSid,
+      from: this.from,
+      tier: this.tier,
+      startedAt: new Date(this.callStartedAt),
+      recorder: this.recorder,
+      notice: this.recordingNoticeSaid,
+      partial,
+    }).catch((e) => console.error("[recording] save failed:", e));
   }
 
   private onTwilioMessage(data: WebSocket.RawData): void {
@@ -330,7 +344,8 @@ export class Bridge {
         // A session gives us a pairing code + web event fan-out, so the realtime
         // bot can push images/choices to a paired browser just like the cascaded one.
         this.session = createSession(this.callSid, this.from, facts);
-        if (blobStore) this.recorder = new CallRecorder();
+        if (recordingActive()) this.recorder = new CallRecorder();
+        liveBridges.add(this);
         this.startRealtime(facts);
         break;
       }
@@ -349,7 +364,7 @@ export class Bridge {
         console.log(`[call] end ${this.callSid} from ${this.from}`);
         db.recordCallEnd(this.callSid);
         this.rs?.close();
-        void this.finalizeRecording();
+        this.saveRecordingNow();
         this.reportCall();
         if (this.callSid) endSession(this.callSid);
         break;
@@ -400,14 +415,15 @@ export class Bridge {
     // Deterministic opening line so Elle speaks the instant the call connects
     // instead of waiting for the caller (no LLM/STT round-trip = no dead air).
     // If the call is recorded, the consent notice leads the greeting.
-    const greeting = buildGreeting(config.recording.enabled && Boolean(blobStore));
+    const greeting = buildGreeting(recordingActive());
     // Tell the model it already opened with this line, so it doesn't greet,
     // re-introduce itself, or repeat the recording notice on its first turn.
     // Greeting text is config-derived, so this stays in the STATIC block. In
     // bilingual mode the cascade closes the greeting with the Spanish invite
     // (spoken by the Spanish voice), so quote that too — otherwise the model
     // re-offers Spanish on its first turn.
-    const greetingSaid = spanishEnabled() ? `${greeting} ${SPANISH_INVITE}` : greeting;
+    const greetingSaid = spanishEnabled() ? `${greeting} ${spanishInvite(recordingActive())}` : greeting;
+    if (recordingActive()) this.recordingNoticeSaid = greetingSaid;
     const instructions =
       `${personaCore("voice", "inline")}\n\n` +
       `You have already opened the call by saying: "${greetingSaid}" Do not greet again, ` +
@@ -424,7 +440,6 @@ export class Bridge {
       },
       {
         onAudioDelta: (b64) => {
-          this.recorder?.pushBot(Buffer.from(b64, "base64"));
           this.enqueueAudio(b64); // paced send to Twilio (smooths choppy playback)
         },
         onSpeechStarted: () => {

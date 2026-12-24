@@ -85,7 +85,7 @@ already flows through the bridge, so recordings are assembled in-process and upl
 bucket in the same project. No Twilio recording product, no third-party processor, no audio
 leaving the perimeter, and no per-minute recording fees. It ships <strong>disabled</strong>
 because recording is a consent decision before it is a technical one: enabling it requires the
-spoken notice in the greeting (wired via <code>recordingNotice()</code>) and honoring
+spoken notice, which is fixed text at the start of the greeting (<code>buildGreeting()</code>), never left to the model, and honoring
 two-party-consent law for callers in states that require it.</p>
 
 <h2>The honest gap list</h2>

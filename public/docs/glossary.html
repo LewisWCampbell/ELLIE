@@ -108,7 +108,7 @@ Secret Manager and are documented by name only, everywhere, always.</p>
 <tr><td><code>REALTIME_PROVIDER</code></td><td>Default voice architecture: deepgram (cascade) | openai (demo); owner-overridable at runtime.</td></tr>
 <tr><td><code>REALTIME_VOICE</code></td><td>Voice for the fused demo mode.</td></tr>
 <tr><td><code>RECORDING_BUCKET</code></td><td>GCS bucket for recordings, when enabled.</td></tr>
-<tr><td><code>RECORDING_ENABLED</code></td><td>Off by default; enabling requires the spoken consent notice.</td></tr>
+<tr><td><code>RECORDING_ENABLED</code></td><td>Off by default. When on, every call is recorded and the greeting opens with a spoken notice.</td></tr>
 <tr><td><code>RECORDING_PREFIX</code></td><td>Object prefix inside the bucket.</td></tr>
 <tr><td><code>SITE_URL</code></td><td>The human-facing website visitors and callers are sent to; distinct from PUBLIC_URL (this service's origin).</td></tr>
 <tr><td><code>SILENT_HANGUP_SECONDS</code></td><td>Hang up if the caller has said nothing this long (default 75); 0 disables.</td></tr>

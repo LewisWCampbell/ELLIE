@@ -40,6 +40,15 @@ export type Channel = "voice" | "web";
  */
 export const SPANISH_INVITE = "Y si prefieres hablar en español, solo dímelo.";
 
+/**
+ * The Spanish close of the greeting. When the call is recorded it carries the
+ * recording notice too, so a caller who understood none of the English opening
+ * has still been told, in their language, before they say anything.
+ */
+export function spanishInvite(recordingOn: boolean): string {
+  return recordingOn ? `Esta llamada se graba. ${SPANISH_INVITE}` : SPANISH_INVITE;
+}
+
 /** Whether Spanish is switched on (config LANGUAGES includes "es"). */
 export function spanishEnabled(): boolean {
   return config.languages.supported.includes("es");

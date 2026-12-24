@@ -358,10 +358,11 @@ export const config = {
   },
 
   /**
-   * Call recording (realtime/barge-in path). When enabled, each call's audio is
+   * Call recording. When enabled, every call on the realtime voice path is
    * captured as a stereo WAV (caller left, Elle right) and uploaded to a Google
-   * Cloud Storage bucket alongside a JSON sidecar (metadata + transcript). Off by
-   * default: recording has consent/compliance implications — see docs/recording.md.
+   * Cloud Storage bucket with a JSON sidecar (metadata + transcript), and the
+   * greeting opens with a spoken notice. Off until switched on, because that
+   * notice is a consent decision. See docs/recording.md.
    * Auth is ADC (the Cloud Run service account needs write access to the bucket).
    */
   recording: {

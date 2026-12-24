@@ -2,7 +2,8 @@ import { config } from "../config";
 import * as db from "../db";
 import { provider as defaultLlm } from "../llm/provider";
 import { ChatResponse, LlmProvider, NeutralMessage, ToolDef, ToolResultMsg } from "../llm/types";
-import { SPANISH_INVITE, spanishEnabled } from "../persona";
+import { spanishInvite, spanishEnabled } from "../persona";
+import { recordingActive } from "../recording/blob";
 import { RealtimeFactory, RealtimeHandlers, RealtimeModel, RealtimeSessionConfig } from "./types";
 import { deepgramSttFactory, SttFactory, SttStream } from "./deepgram/stt";
 import { deepgramTts, Tts, TtsSession } from "./deepgram/tts";
@@ -160,7 +161,7 @@ export class DeepgramCascade implements RealtimeModel {
     // Bilingual deploys close the greeting with one Spanish sentence, spoken
     // by the SPANISH voice (the English voice would mangle its pronunciation),
     // so Spanish-only callers hear in their own language that they can switch.
-    const invite = spanishEnabled() ? SPANISH_INVITE : "";
+    const invite = spanishEnabled() ? spanishInvite(recordingActive()) : "";
     const full = invite ? `${clean} ${invite}` : clean;
     const seq = ++this.turnSeq;
     this.turnT0 = Date.now(); // keeps the greeting's timing log sane

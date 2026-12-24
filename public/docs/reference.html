@@ -78,7 +78,7 @@ documented where they live. This atlas is the index; the code is the detail.</p>
 <tr><th>File</th><th>Owns</th></tr>
 <tr><td><code>src/booking/booking.ts</code></td><td>The <code>book_intro_call</code> tool: validation, free/busy, tentative event creation, lead-capture fallback, booking rows.</td></tr>
 <tr><td><code>src/booking/calendar.ts</code></td><td>The Google Calendar client (ADC auth), injectable for tests.</td></tr>
-<tr><td><code>src/recording/recorder.ts</code> · <code>wav.ts</code> · <code>blob.ts</code></td><td>Off-by-default call recording: stereo WAV assembly (caller left, Elle right), GCS upload with JSON sidecar.</td></tr>
+<tr><td><code>src/recording/recorder.ts</code> · <code>wav.ts</code> · <code>blob.ts</code> · <code>save.ts</code></td><td>Call recording, off until enabled: stereo WAV assembly (caller left, Elle right), GCS upload with JSON sidecar, retries, and a per-call outcome so a lost recording is reported.</td></tr>
 </table></div>
 
 <h2>Verification suites</h2>

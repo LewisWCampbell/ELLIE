@@ -6,6 +6,8 @@ import { sharedCalendar } from "./booking/booking";
 import { runCalendarCheck } from "./booking/calendarCheck";
 import { sendDueReminders } from "./booking/reminders";
 import { archiveStatus } from "./archive";
+import { recordingActive, recordingMisconfigured, recordingStore } from "./recording/blob";
+import { recordingPath } from "./recording/save";
 import { gapReport, formatGapReport, maybeSendDigest } from "./gaps";
 import { dailyReport, formatDailyReport, maybeSendDaily } from "./daily";
 import {
@@ -143,7 +145,60 @@ adminRouter.get("/admin/calls.json", requireToken, (_req: Request, res: Response
   res.json({ calls });
 });
 
-adminRouter.get("/admin/calls", requireToken, (_req: Request, res: Response) => {
+/**
+ * A call's recording, streamed from the bucket through this service so the
+ * bucket itself never has to be readable by a browser. The path comes from the
+ * outcome table when this instance saved it; after a restart that table is
+ * empty, so it is rebuilt from the day the call started.
+ */
+adminRouter.get("/admin/recording/:callSid", requireToken, async (req: Request, res: Response) => {
+  const store = recordingStore();
+  if (!store) {
+    res.status(404).send("Call recording is off.");
+    return;
+  }
+  const callSid = String(req.params.callSid).replace(/\.wav$/, "");
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(callSid)) {
+    res.status(400).send("Bad call id.");
+    return;
+  }
+  const paths: string[] = [];
+  const saved = db.getRecording(callSid)?.path;
+  if (saved) paths.push(saved);
+  const call = db.getCall(callSid);
+  if (call) {
+    const started = new Date(call.started_at.includes("T") ? call.started_at : `${call.started_at.replace(" ", "T")}Z`);
+    paths.push(`${recordingPath(callSid, started)}.wav`);
+  }
+  try {
+    for (const p of [...new Set(paths)]) {
+      const data = await store.read(p);
+      if (!data) continue;
+      res.setHeader("Cache-Control", "private, no-store");
+      res.setHeader("Content-Disposition", `inline; filename="${callSid}.wav"`);
+      res.type("audio/wav").send(data);
+      return;
+    }
+    res.status(404).send("No recording found for that call.");
+  } catch (e) {
+    console.error("[recording] read failed:", e);
+    res.status(502).send("Could not read the recording from storage.");
+  }
+});
+
+function recordingCell(callSid: string, token: string): string {
+  if (!config.recording.enabled) return "";
+  const r = db.getRecording(callSid);
+  const link = `<a href="/admin/recording/${encodeURIComponent(callSid)}.wav?token=${encodeURIComponent(token)}">play recording</a>`;
+  if (!r) return ` · ${link}`;
+  if (r.status === "saved") return ` · ${link}`;
+  if (r.status === "partial") return ` · ${link} (cut short by a restart)`;
+  if (r.status === "empty") return ` · no audio`;
+  return ` · <strong>NOT RECORDED</strong>: ${esc(r.error ?? "unknown error")}`;
+}
+
+adminRouter.get("/admin/calls", requireToken, (req: Request, res: Response) => {
+  const token = String(req.query.token ?? "");
   const calls = db.getRecentCalls(25);
   const body =
     calls.length === 0
@@ -164,7 +219,7 @@ adminRouter.get("/admin/calls", requireToken, (_req: Request, res: Response) => 
             return `<details>
               <summary><span class="mono">${esc(c.started_at)}</span> &nbsp; <strong>${esc(
                 c.phone_number
-              )}</strong> &nbsp; <span class="muted">${c.ended_at ? "ended " + esc(c.ended_at) : "no end recorded"} · ${lines.length} turns</span></summary>
+              )}</strong> &nbsp; <span class="muted">${c.ended_at ? "ended " + esc(c.ended_at) : "no end recorded"} · ${lines.length} turns${recordingCell(c.call_sid, token)}</span></summary>
               <div class="convo">${convo}</div>
             </details>`;
           })
@@ -428,10 +483,12 @@ async function collectStatus(): Promise<StatusRow[]> {
 
   rows.push({
     feature: "Call recording",
-    state: config.recording.enabled && config.recording.bucket ? "ok" : "off",
-    detail: config.recording.enabled
-      ? `enabled, bucket=${config.recording.bucket || "MISSING"}`
-      : "disabled (consent notice not in greeting yet)",
+    state: recordingMisconfigured() ? "warn" : recordingActive() ? "ok" : "off",
+    detail: recordingMisconfigured()
+      ? "RECORDING_ENABLED is true but RECORDING_BUCKET is not set: calls are NOT being recorded"
+      : recordingActive()
+        ? `on, every call to gs://${config.recording.bucket}/${config.recording.prefix}; callers are told at the start of the call`
+        : "off (./tools/enable-recording.sh turns it on)",
   });
 
   // Call history is the one thing whose loss is silent: an empty call list
