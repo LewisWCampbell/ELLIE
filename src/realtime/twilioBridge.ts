@@ -11,7 +11,7 @@ import { verifyMediaToken } from "./route";
 import { CallerTier, limitedNote } from "../callerPolicy";
 import { CallRecorder } from "../recording/recorder";
 import { recordingActive, recordingMisconfigured, recordingStore } from "../recording/blob";
-import { noteUnrecorded, pendingRecordings, saveRecording } from "../recording/save";
+import { Checkpointer, noteUnrecorded, pendingRecordings, saveRecording } from "../recording/save";
 import { BOOK_INTRO_CALL, handleBookIntroCall } from "../booking/booking";
 import { CHECK_AVAILABILITY, handleCheckAvailability } from "../booking/availability";
 import { sendConsentConfirmation } from "../sms";
@@ -167,6 +167,8 @@ export class Bridge {
   private recordingFinalized = false;
   /** The opening line as spoken, kept with the recording as proof of notice. */
   private recordingNoticeSaid = "";
+  /** Saves the call piece by piece as it goes, in case the process dies mid-call. */
+  private checkpoints: Checkpointer | null = null;
   /** Approx. ms of bot audio actually sent to Twilio since the current utterance began. */
   private playedMs = 0;
   /** Wall-clock time Elle's current reply started speaking, for the barge-in grace window. */
@@ -285,6 +287,17 @@ export class Bridge {
     this.paceSent = 0;
   }
 
+  private recordingJob(recorder: CallRecorder) {
+    return {
+      callSid: this.callSid,
+      from: this.from,
+      tier: this.tier,
+      startedAt: new Date(this.callStartedAt),
+      recorder,
+      notice: this.recordingNoticeSaid,
+    };
+  }
+
   /**
    * Hand the captured audio to the saver. Runs at most once per call and never
    * throws into the socket teardown; the saver retries and records the outcome.
@@ -300,15 +313,7 @@ export class Bridge {
       if (recordingMisconfigured()) noteUnrecorded(this.callSid, "recording is on but RECORDING_BUCKET is not set");
       return;
     }
-    void saveRecording(store, {
-      callSid: this.callSid,
-      from: this.from,
-      tier: this.tier,
-      startedAt: new Date(this.callStartedAt),
-      recorder: this.recorder,
-      notice: this.recordingNoticeSaid,
-      partial,
-    }).catch((e) => console.error("[recording] save failed:", e));
+    void saveRecording(store, { ...this.recordingJob(this.recorder), partial, checkpoints: this.checkpoints ?? undefined }).catch((e) => console.error("[recording] save failed:", e));
   }
 
   private onTwilioMessage(data: WebSocket.RawData): void {
@@ -347,6 +352,10 @@ export class Bridge {
         if (recordingActive()) this.recorder = new CallRecorder();
         liveBridges.add(this);
         this.startRealtime(facts);
+        {
+          const store = recordingStore();
+          if (store && this.recorder) this.checkpoints = new Checkpointer(store, this.recordingJob(this.recorder));
+        }
         break;
       }
       case "media": {

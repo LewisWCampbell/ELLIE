@@ -52,3 +52,16 @@ export function encodeStereoWav(callerUlaw: Buffer, botUlaw: Buffer, sampleRate 
   }
   return out;
 }
+
+/**
+ * Join WAVs made by encodeStereoWav end to end into one. Used to rebuild a
+ * call from the pieces saved while it was in progress.
+ */
+export function joinWavs(parts: Buffer[]): Buffer {
+  const bodies = parts.filter((p) => p.length > 44).map((p) => p.subarray(44));
+  const dataLen = bodies.reduce((n, b) => n + b.length, 0);
+  const header = Buffer.from(encodeStereoWav(Buffer.alloc(0), Buffer.alloc(0)));
+  header.writeUInt32LE(36 + dataLen, 4);
+  header.writeUInt32LE(dataLen, 40);
+  return Buffer.concat([header, ...bodies]);
+}

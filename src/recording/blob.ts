@@ -11,6 +11,10 @@ export interface BlobStore {
   put(path: string, data: Buffer, contentType: string): Promise<string>;
   /** The object's bytes, or null when there is no such object. */
   read(path: string): Promise<Buffer | null>;
+  /** Every object under a prefix, with when it was last written. */
+  list(prefix: string): Promise<Array<{ path: string; updated: Date }>>;
+  /** Remove an object. Removing one that is not there is not an error. */
+  remove(path: string): Promise<void>;
 }
 
 /**
@@ -39,6 +43,13 @@ export function createBlobStore(): BlobStore | null {
         if ((e as { code?: number }).code === 404) return null;
         throw e;
       }
+    },
+    async list(prefix) {
+      const [files] = await bucket.getFiles({ prefix });
+      return files.map((f) => ({ path: f.name, updated: new Date(String(f.metadata.updated ?? 0)) }));
+    },
+    async remove(path): Promise<void> {
+      await bucket.file(path).delete({ ignoreNotFound: true });
     },
   };
 }

@@ -70,6 +70,10 @@ async function main(): Promise<void> {
     async read() {
       return null;
     },
+    async list() {
+      return [];
+    },
+    async remove() {},
   };
   const rec = new CallRecorder();
   rec.pushCaller(Buffer.alloc(160, 0x10));
@@ -93,6 +97,7 @@ async function main(): Promise<void> {
   console.log("  ✓ speech cut off by an interruption is not in the recording");
   console.log("  ✓ the owner can play a recording back from the calls page; no token, no audio");
   console.log("  ✓ a failed upload is retried, and a lost recording is on the record");
+  console.log("  ✓ a call cut off by the process dying is rebuilt from its checkpoints");
   console.log("  ✓ a call in progress at shutdown is saved as partial");
   console.log("  ✓ recording switched on with no bucket is reported, call by call");
 }
@@ -124,7 +129,8 @@ async function endToEnd(): Promise<void> {
   try {
     const { Bridge, flushRecordings } = await import("../realtime/twilioBridge");
     const blob = await import("./blob");
-    const { saveRecording, recordingPath } = await import("./save");
+    const { saveRecording, recordingPath, partsPrefix, Checkpointer, recoverInterrupted } = await import("./save");
+    const { joinWavs } = await import("./wav");
     const db = await import("../db");
     const { dailyReport, formatDailyReport } = await import("../daily");
     type Handlers = import("../realtime/types").RealtimeHandlers;
@@ -143,6 +149,19 @@ async function endToEnd(): Promise<void> {
       async read(p) {
         return objects.get(p) ?? null;
       },
+      async list(prefix) {
+        return [...objects.keys()].filter((k) => k.startsWith(prefix)).map((k) => ({ path: k, updated: written.get(k) ?? new Date() }));
+      },
+      async remove(p) {
+        objects.delete(p);
+      },
+    };
+    const written = new Map<string, Date>();
+    const realPut = bucket.put;
+    bucket.put = async (p, d, t) => {
+      const uri = await realPut(p, d, t);
+      written.set(p, new Date());
+      return uri;
     };
 
     class Phone extends EventEmitter {
@@ -227,7 +246,11 @@ async function endToEnd(): Promise<void> {
     assert.ok(sentBefore < 53, "the interrupted reply was cut short");
     assert.strictEqual(wav.readInt16LE(44), ulawByteToPcm16(0x22), "the caller is on the left channel");
     assert.strictEqual(db.getRecording("CAsaved")?.status, "saved");
-    assert.strictEqual(objects.size, 2, "one WAV and one sidecar, saved once though the call ended twice");
+    assert.deepStrictEqual(
+      [...objects.keys()].sort(),
+      [`${base}.json`, `${base}.wav`],
+      "one WAV and one sidecar, saved once though the call ended twice, and no checkpoints left behind"
+    );
 
     // --- the owner can play it back, and nobody else can -------------------------
     const express = (await import("express")).default;
@@ -281,6 +304,84 @@ async function endToEnd(): Promise<void> {
     await saveRecording(bucket, { ...job("CAempty"), recorder: new CallRecorder() });
     assert.strictEqual(db.getRecording("CAempty")?.status, "empty");
 
+    // --- a call that stops suddenly: the process dies, nothing gets to say goodbye --
+    {
+      const rec = new CallRecorder();
+      const crashed = { ...job("CAcrash"), recorder: rec, notice: "Just so you know, this call is recorded." };
+      const cp = new Checkpointer(bucket, crashed, 0); // ticks driven by hand
+      rec.pushCaller(Buffer.alloc(800, 0x22));
+      rec.pushBot(Buffer.alloc(400, 0x44));
+      await cp.tick();
+      rec.pushCaller(Buffer.alloc(800, 0x33));
+      await cp.tick();
+      await cp.tick(); // nothing new: no empty piece
+      rec.pushCaller(Buffer.alloc(160, 0x55)); // said after the last checkpoint: lost with the process
+      // ...and here the process is killed. No stop frame, no close, no upload.
+      const dir = partsPrefix("CAcrash", started);
+      const pieces = [...objects.keys()].filter((k) => k.startsWith(dir)).sort();
+      assert.deepStrictEqual(pieces.map((k) => k.slice(dir.length)), ["000001.wav", "000002.wav", "call.json"]);
+
+      // Too fresh to tell from a live call: left alone.
+      assert.deepStrictEqual(await recoverInterrupted(bucket), []);
+      assert.ok(objects.has(`${dir}000001.wav`));
+
+      // Later, any instance finds the pieces and rebuilds the recording.
+      const later = new Date(Date.now() + 10 * 60_000);
+      assert.deepStrictEqual(await recoverInterrupted(bucket, later), ["CAcrash"]);
+      const crashBase = recordingPath("CAcrash", started);
+      const got = objects.get(`${crashBase}.wav`) as Buffer;
+      assert.strictEqual((got.length - 44) / 4, 1600, "everything up to the last checkpoint is there");
+      assert.strictEqual(got.readUInt32LE(40), got.length - 44, "and it is a well formed WAV");
+      assert.strictEqual(got.readInt16LE(44), ulawByteToPcm16(0x22), "first piece first");
+      assert.strictEqual(got.readInt16LE(44 + 800 * 4), ulawByteToPcm16(0x33), "second piece after it");
+      // Elle spoke after the caller's first 800 samples, so that is where she is,
+      // across the boundary between the two pieces.
+      assert.strictEqual(got.readInt16LE(44 + 900 * 4 + 2), ulawByteToPcm16(0x44), "Elle's side kept in step");
+      assert.strictEqual(got.readInt16LE(44 + 400 * 4 + 2), ulawByteToPcm16(ULAW_SILENCE));
+      assert.strictEqual(got.readInt16LE(44 + 1300 * 4 + 2), ulawByteToPcm16(ULAW_SILENCE));
+      const crashMeta = JSON.parse(String(objects.get(`${crashBase}.json`)));
+      assert.strictEqual(crashMeta.partial, true);
+      assert.match(crashMeta.recovered, /stopped suddenly/);
+      assert.strictEqual(crashMeta.from, "+1555", "who called survives the crash");
+      assert.match(crashMeta.notice, /recorded/);
+      assert.strictEqual(db.getRecording("CAcrash")?.status, "partial");
+      assert.ok(![...objects.keys()].some((k) => k.startsWith(dir)), "the pieces are cleaned up");
+      assert.deepStrictEqual(await recoverInterrupted(bucket, later), [], "a second sweep finds nothing to do");
+      assert.strictEqual(joinWavs([]).length, 44);
+
+      // Through the bridge: a live call writes checkpoints as it goes.
+      const live = startCall("CAlive");
+      callerSpeaks(live.phone, 10);
+      const liveDir = partsPrefix("CAlive", new Date());
+      await tick(20);
+      assert.ok(objects.has(`${liveDir}call.json`), "the call announces itself to recovery as it starts");
+      assert.deepStrictEqual(await recoverInterrupted(bucket, later, 0).then((r) => r.includes("CAlive")), false, "nothing to rebuild before the first piece");
+      hangUp(live.phone);
+      await flushRecordings();
+      assert.ok(objects.has(`${recordingPath("CAlive", new Date())}.wav`));
+
+      // The final upload failing leaves every piece, so recovery loses nothing.
+      const rec2 = new CallRecorder();
+      rec2.pushCaller(Buffer.alloc(1600, 0x22));
+      const j2 = { ...job("CAupfail"), recorder: rec2 };
+      const cp2 = new Checkpointer(bucket, j2, 0);
+      await cp2.tick();
+      rec2.pushCaller(Buffer.alloc(800, 0x33));
+      const realPut2 = bucket.put;
+      bucket.put = async (p, d, t) => {
+        if (!p.includes("-in-progress/")) throw new Error("503 backend unavailable");
+        return realPut2(p, d, t);
+      };
+      await saveRecording(bucket, { ...j2, checkpoints: cp2 }, { backoffMs: () => 1 });
+      bucket.put = realPut2;
+      assert.strictEqual(db.getRecording("CAupfail")?.status, "failed");
+      assert.deepStrictEqual(await recoverInterrupted(bucket, later), ["CAupfail"]);
+      const up = objects.get(`${recordingPath("CAupfail", started)}.wav`) as Buffer;
+      assert.strictEqual((up.length - 44) / 4, 2400, "the whole call, including what came after the last timed checkpoint");
+      assert.strictEqual(db.getRecording("CAupfail")?.status, "partial", "the failed outcome is replaced");
+      db.saveRecordingOutcome({ callSid: "CAupfail", status: "empty", path: null, durationMs: 0, error: null });
+    }
+
     // --- shutdown mid-call keeps what there is ---------------------------------
     call = startCall("CAmidcall");
     callerSpeaks(call.phone, 10);
@@ -296,11 +397,11 @@ async function endToEnd(): Promise<void> {
     db.recordCallStart("CAlost", "+1555");
     db.recordCallEnd("CAlost");
     let report = dailyReport(new Date(Date.now() + 1000), 10 * 86400);
-    assert.deepStrictEqual(report.recordings, { saved: 2, missing: 1, of: 3 });
+    assert.deepStrictEqual(report.recordings, { saved: 3, missing: 1, of: 4 });
     assert.strictEqual(report.failures.total, 0, "a lost recording is not counted as a failed reply");
     const text = formatDailyReport(report);
-    assert.match(text, /PROBLEM: 1 call of 3 in the last 24 hours was NOT recorded/);
-    assert.match(text, /Recorded  2 of 3/);
+    assert.match(text, /PROBLEM: 1 call of 4 in the last 24 hours was NOT recorded/);
+    assert.match(text, /Recorded  3 of 4/);
 
     // --- switched on with no bucket: calls go ahead, and each is reported -------
     blob.setRecordingStore(undefined); // back to configuration: enabled, no bucket

@@ -42,6 +42,24 @@ export class CallRecorder {
     return this.callerLen === 0 && this.botLen === 0;
   }
 
+  /** How much of the call has already been handed out by takeSegment, in bytes. */
+  private taken = 0;
+
+  /**
+   * The stretch of the call since the last segment, as its own stereo WAV, or
+   * null when nothing new has arrived. Segments laid end to end are the call.
+   * Measured on the caller's clock, which runs for the whole call; anything
+   * Elle has said past that point lands in the next segment.
+   */
+  takeSegment(): Buffer | null {
+    const end = this.callerLen;
+    if (end <= this.taken) return null;
+    const caller = Buffer.concat(this.caller).subarray(this.taken, end);
+    const bot = Buffer.concat(this.bot).subarray(Math.min(this.taken, this.botLen), Math.min(end, this.botLen));
+    this.taken = end;
+    return encodeStereoWav(caller, bot);
+  }
+
   toWav(): Buffer {
     return encodeStereoWav(Buffer.concat(this.caller), Buffer.concat(this.bot));
   }

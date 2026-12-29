@@ -55,6 +55,13 @@ service keeps account of each one:
   status page says so too.
 - When the service is shut down for a deploy, calls in progress are saved as
   far as they got and marked partial.
+- When the service stops suddenly (a crash, running out of memory, the machine
+  taken away), the call is still kept. Every 5 seconds during a call the newest
+  stretch is written to the bucket under `recordings-in-progress/`. A sweep on
+  start and every 3 minutes finds pieces nobody has added to for 2 minutes,
+  joins them into the recording in the usual place, marks it partial with a
+  note saying why, and removes the pieces. At most the last 5 seconds are lost.
+  The same pieces rescue a call whose final upload failed all three tries.
 
 ## What is and is not recorded
 
@@ -91,8 +98,9 @@ service keeps account of each one:
   once rendered, so a call at the 10 minute cap is about 20 MB. At the default
   limit of 20 calls at once that fits, but it is the first thing to revisit if
   the call cap is raised.
-- If the service is killed without warning, a call in progress loses its
-  recording. A normal deploy gives it time to save.
+- If the service is killed without warning, up to the last 5 seconds of a
+  call in progress are lost, and its recording appears a few minutes later
+  once the sweep rebuilds it.
 - The outcome table lives on the instance and resets when it restarts. The
   recordings themselves do not; after a restart the play link finds them by
   the day the call started.
@@ -101,7 +109,8 @@ service keeps account of each one:
 
 - `src/recording/wav.ts`, `recorder.ts`: the two channels and the WAV.
 - `src/recording/blob.ts`: the bucket. Another storage provider is one new class.
-- `src/recording/save.ts`: upload, retries, and the outcome of each call.
+- `src/recording/save.ts`: upload, retries, the outcome of each call, the
+  in-call checkpoints and the sweep that rebuilds a call from them.
 - `src/realtime/twilioBridge.ts`: taps the caller's audio as it arrives and
   Elle's as it is sent.
 - `npm run verify:recording`: whole calls through the real bridge with a fake

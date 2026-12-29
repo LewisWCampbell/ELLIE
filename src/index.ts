@@ -15,7 +15,8 @@ import { realtimeRouter } from "./realtime/route";
 import { smsRouter } from "./sms";
 import { telegramRouter } from "./telegram";
 import { createMediaWss, flushRecordings } from "./realtime/twilioBridge";
-import { recordingActive, recordingMisconfigured } from "./recording/blob";
+import { recordingActive, recordingMisconfigured, recordingStore } from "./recording/blob";
+import { recoverInterrupted } from "./recording/save";
 import { currentRealtimeFactory } from "./realtime/factory";
 import { webRouter, createPairingWss } from "./web";
 import { adminRouter } from "./admin";
@@ -203,6 +204,21 @@ setInterval(() => {
  * specific local hour, and an hourly tick that started at the wrong minute
  * could deliver it fifty-nine minutes late.
  */
+/**
+ * Calls that stopped suddenly. A call is saved piece by piece while it is in
+ * progress; if the process died mid-call, those pieces are all that is left of
+ * it, and this joins them into the recording. Runs on start and then every few
+ * minutes, because the instance that picks up after a crash starts while the
+ * pieces are still too fresh to tell apart from a live call's.
+ */
+function recoverRecordings(): void {
+  const store = recordingStore();
+  if (!store) return;
+  void recoverInterrupted(store).catch((e) => console.error("[recording] recovery sweep failed:", e));
+}
+setTimeout(recoverRecordings, 5000).unref();
+setInterval(recoverRecordings, 3 * 60 * 1000).unref();
+
 setInterval(() => {
   void maybeSendDaily()
     .then((r) => {
