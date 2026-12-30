@@ -154,6 +154,25 @@ the point: the supervisor can lag the conversation, and a caller can be told a
 slot is held a moment before the write fails. Designing those handoffs, rather
 than discovering them in production, is the work.
 
+### The `v3-reliable` branch: experimenting with my own interaction model
+
+That work has started, on a branch and nowhere else. `v3-reliable` is
+experimentation in creating my own interaction model: fine-tuning an open
+full-duplex model (PersonaPlex) so that it makes Elle's tool calls itself,
+in its own text stream, and carries on speaking when the result comes back.
+It holds the training contract, a synthetic dataset generator, the trainer
+and its evaluation, and the scripts to run them on one cloud GPU.
+
+It is an experiment, and it is labelled as one on purpose:
+
+- Nothing on that branch runs in production. Elle answers the phone today
+  with the cascade described above, and `main` does not contain it.
+- It has no result yet. A miniature end-to-end run on a CPU was inconclusive,
+  and the GPU pilot that would say whether the approach works has not been run.
+- It is trained on synthetic conversations only. No real call is in it.
+
+It merges into `main` if and when the pilot passes.
+
 The pieces are staged. `RealtimeModel` means a fourth brain is one file and
 one enum value; the mu-law and resampling audio path is built and verified;
 the [scaling study](https://lewiswcampbell.com/elle-at-scale.html) prices the
