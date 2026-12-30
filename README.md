@@ -166,7 +166,8 @@ and its evaluation, and the scripts to run them on one cloud GPU.
 It is an experiment, and it is labelled as one on purpose:
 
 - Nothing on that branch runs in production. Elle answers the phone today
-  with the cascade described above, and `main` does not contain it.
+  with the cascade described above. `main` carries only an earlier version
+  of the training code, and none of it is wired into the service.
 - It has no result yet. A miniature end-to-end run on a CPU was inconclusive,
   and the GPU pilot that would say whether the approach works has not been run.
 - It is trained on synthetic conversations only. No real call is in it.
